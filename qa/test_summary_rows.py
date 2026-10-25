@@ -88,6 +88,11 @@ def test_backend_values():
     ]
     for new_key, raw_key in pairs:
         assert s[new_key] == int(raw[raw_key] or 0), (new_key, s[new_key], raw[raw_key])
+    from logic import total_overtime_days
+    assert s["total_days"] == total_overtime_days(
+        raw["end_hours"], 0, raw["end_overtime"], 0, raw["end_days"], 0), s
+    assert s["total_prev_days"] == total_overtime_days(
+        0, raw["prev_h_end"], 0, raw["prev_o_end"], 0, raw["prev_d_end"]), s
 
     backend._refresh_yearly_panorama_impl()
     ys = backend._year_summary
@@ -98,6 +103,10 @@ def test_backend_values():
     assert ys["hours_end_value"] == int(dec["end_hours"] or 0), ys
     assert ys["days_end_value"] == int(dec["end_days"] or 0), ys
     assert ys["overtime_end_value"] == int(dec["end_overtime"] or 0), ys
+    assert ys["total_days"] == total_overtime_days(
+        dec["end_hours"], 0, dec["end_overtime"], 0, dec["end_days"], 0), ys
+    assert ys["total_prev_days"] == total_overtime_days(
+        0, dec["prev_h_end"], 0, dec["prev_o_end"], 0, dec["prev_d_end"]), ys
 
     # Для сменного графика годовая панель показывает полный период декабрь–ноябрь.
     shift_group = db.add_group("Сменный график", is_shift=True)
@@ -129,6 +138,7 @@ MONTH = {
     "overtime_prev_end_value": 600,
     "norm_minutes": "168 ч.", "shift_night": "48 ч.", "shift_holiday": "16 ч.",
     "total_days": 12,
+    "total_prev_days": 4,
 }
 YEAR = dict(MONTH)
 
@@ -232,7 +242,7 @@ def test_qml_rows(app):
                 "БЫЛО", "ОТРАБОТАНО", "КОМПЕНСИРОВАНО", "ОСТАЛОСЬ",
                 "на 1 октября", "за октябрь", "на 31 октября",
                 "12 ч.", "+16 ч.", "−8 ч.", "20 ч.",
-                "2025 год: 20 ч.", "Всего", "12 дней"):
+                "2025 год: 20 ч.", "Всего", "12 дней", "2025 год: 4 дня"):
             assert needed in by_text, (needed, sorted(by_text))
         assert not any("(" in value and ")" in value for value in by_text), sorted(by_text)
         assert "?" not in by_text
@@ -309,7 +319,7 @@ def test_qml_rows(app):
         for needed in (
                 "БЫЛО", "ОТРАБОТАНО", "КОМПЕНСИРОВАНО", "ОСТАЛОСЬ",
                 "12 ч.", "+16 ч.", "−8 ч.", "20 ч.",
-                "2025 год: 20 ч.", "Всего", "12 дней"):
+                "2025 год: 20 ч.", "Всего", "12 дней", "2025 год: 4 дня"):
             assert needed in narrow, (needed, sorted(narrow))
         assert "было" not in narrow, "вертикальных блоков быть не должно"
         check_inside()

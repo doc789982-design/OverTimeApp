@@ -5,7 +5,7 @@ import io
 from PySide6.QtCore import QFile, QIODevice
 
 from utils import next_month, d_iso, d_parse, fmt_date_iso, intersect, merge_intervals, subtract_intervals
-from logic import compute_month_summary, is_employee_shift, default_is_working, build_shifted_weekend_checker, resolve_is_working
+from logic import compute_month_summary, is_employee_shift, default_is_working, build_shifted_weekend_checker, resolve_is_working, total_overtime_days
 
 def ensure_openpyxl():
     try:
@@ -475,6 +475,23 @@ class TemplateExporter:
                 prev = (TemplateExporter._fmt_days_ru(prev_val) if is_days else TemplateExporter._fmt_minutes_ru(prev_val))
                 return f"{main}\n({prev})"
 
+            def fmt_total_days_excel(hours, prev_hours, overtime, prev_overtime, days, prev_days):
+                current = total_overtime_days(hours, 0, overtime, 0, days, 0)
+                previous = total_overtime_days(0, prev_hours, 0, prev_overtime, 0, prev_days)
+                text = "Всего " + TemplateExporter._fmt_days_ru(current)
+                if previous != 0:
+                    text += "\n(" + TemplateExporter._fmt_days_ru(previous) + ")"
+                return text
+
+            open_total_days = fmt_total_days_excel(
+                summ["start_hours"], summ["prev_h_start"],
+                summ["start_overtime"], summ["prev_o_start"],
+                summ["start_days"], summ["prev_d_start"])
+            end_total_days = fmt_total_days_excel(
+                summ["end_hours"], summ["prev_h_end"],
+                summ["end_overtime"], summ["prev_o_end"],
+                summ["end_days"], summ["prev_d_end"])
+
             values = {
                 "{{EMP_NO}}": str(i + 1),
                 "{{EMP_FIO_RANK_POS}}": fio_rank_pos,
@@ -482,7 +499,7 @@ class TemplateExporter:
                 # Остатки на начало (с Эталоном в скобках)
                 "{{OPEN_HOURS}}": fmt_bal_excel(summ["start_hours"], summ["prev_h_start"]),
                 "{{OPEN_OVERTIME}}": fmt_bal_excel(summ["start_overtime"], summ["prev_o_start"]),
-                "{{OPEN_DAYS}}": fmt_bal_excel(summ["start_days"], summ["prev_d_start"], True),
+                "{{OPEN_DAYS}}": fmt_bal_excel(summ["start_days"], summ["prev_d_start"], True) + "\n" + open_total_days,
                 
                 "{{MONTH_HOURS}}": TemplateExporter._fmt_minutes_ru(summ["acc_hours"]) + night_shift_str,
                 "{{MONTH_OVERTIME}}": TemplateExporter._fmt_minutes_ru(summ["acc_overtime"]),
@@ -496,7 +513,7 @@ class TemplateExporter:
                 # Остатки на конец (с Эталоном в скобках)
                 "{{BAL_END_HOURS}}": fmt_bal_excel(summ["end_hours"], summ["prev_h_end"]),
                 "{{BAL_END_OVERTIME}}": fmt_bal_excel(summ["end_overtime"], summ["prev_o_end"]),
-                "{{BAL_END_DAYS}}": fmt_bal_excel(summ["end_days"], summ["prev_d_end"], True),
+                "{{BAL_END_DAYS}}": fmt_bal_excel(summ["end_days"], summ["prev_d_end"], True) + "\n" + end_total_days,
             }
 
             intervals_by_day = compute_day_intervals_in_month(db, eid, year, month)

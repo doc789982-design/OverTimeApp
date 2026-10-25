@@ -2390,10 +2390,16 @@ class Backend(QObject):
             # total_overtime_days в начале файла) — они же используются в годовом виде.
 
             # «Всего дней» — переработка сотрудника в днях (остаток на конец месяца).
+            # «Всего» показывается раздельно по копилкам текущего и предыдущего года.
             total_days = total_overtime_days(
-                summ["end_hours"], summ["prev_h_end"],
-                summ["end_overtime"], summ["prev_o_end"],
-                summ["end_days"], summ["prev_d_end"],
+                summ["end_hours"], 0,
+                summ["end_overtime"], 0,
+                summ["end_days"], 0,
+            )
+            total_prev_days = total_overtime_days(
+                0, summ["prev_h_end"],
+                0, summ["prev_o_end"],
+                0, summ["prev_d_end"],
             )
 
             month_gen = ["января", "февраля", "марта", "апреля", "мая", "июня",
@@ -2452,7 +2458,8 @@ class Backend(QObject):
                 "is_overtime_negative": summ["end_overtime"] < 0,
                 "is_hours_negative": summ["end_hours"] < 0,
                 "is_days_negative": summ["end_days"] < 0,
-                "total_days": int(total_days)
+                "total_days": int(total_days),
+                "total_prev_days": int(total_prev_days),
             }
         else:
             self._month_summary = {}
@@ -2629,7 +2636,8 @@ class Backend(QObject):
                 prev_d_end = s.get("prev_d_end", 0)
 
         # «Всего дней» — та же формула, что и в месячном виде.
-        total_days = total_overtime_days(end_h, prev_h_end, end_o, prev_o_end, end_d, prev_d_end)
+        total_days = total_overtime_days(end_h, 0, end_o, 0, end_d, 0)
+        total_prev_days = total_overtime_days(0, prev_h_end, 0, prev_o_end, 0, prev_d_end)
 
         b_days = o_days = k_days = 0
         for row in self.active_db.conn.execute(
@@ -2714,7 +2722,8 @@ class Backend(QObject):
             "is_hours_negative": end_h < 0,
             "is_overtime_negative": end_o < 0,
             "is_days_negative": end_d < 0,
-            "total_days": int(total_days)
+            "total_days": int(total_days),
+            "total_prev_days": int(total_prev_days)
         }
         self.yearSummaryChanged.emit()
 

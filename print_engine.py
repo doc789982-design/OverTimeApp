@@ -573,7 +573,7 @@ class SheetRenderer:
             y += fm.height()
 
     def _paint_trio_days(self, painter, row, group, trio, days):
-        """Одна наклонная линия через все три колонки + одно число дней под ней."""
+        """Наклонная линия и итог текущего/предыдущего года под ней."""
         rect = self._trio_rect(row, trio)
         mid = (rect.top() + rect.bottom()) / 2
         dy = math.tan(math.radians(10.0)) * rect.width() / 2.0
@@ -581,17 +581,27 @@ class SheetRenderer:
         painter.drawLine(QPointF(rect.left(), mid + dy), QPointF(rect.right(), mid - dy))
 
         cell = self.m.ws.cell(row, trio["ot"])
-        font = QFont(self.qfont(cell))   # копия — не портим кэш шрифтов
-        font.setBold(True)
-        fm = QFontMetrics(font)
-        painter.setFont(font)
-        painter.setPen(QColor("#111111"))
+        base_font = self.qfont(cell)
+        lines = str(days).splitlines()
+        line_fonts = []
+        for i, _line in enumerate(lines):
+            font = QFont(base_font)  # копия — не портим кэш шрифтов
+            font.setBold(i == 0)
+            if i > 0:
+                font.setPixelSize(max(6, int(base_font.pixelSize() * 0.78)))
+            line_fonts.append((font, QFontMetrics(font)))
+
         bot_top = mid + dy + 2
         bot_h = rect.bottom() - bot_top - 2
-        tw = fm.horizontalAdvance(days)
-        x = rect.left() + (rect.width() - tw) / 2
-        y = bot_top + max(0.0, (bot_h - fm.height()) / 2)
-        painter.drawText(int(x), int(y + fm.ascent()), days)
+        total_h = sum(fm.height() for _font, fm in line_fonts)
+        y = bot_top + max(0.0, (bot_h - total_h) / 2)
+        painter.setPen(QColor("#111111"))
+        for line, (font, fm) in zip(lines, line_fonts):
+            painter.setFont(font)
+            tw = fm.horizontalAdvance(line)
+            x = rect.left() + (rect.width() - tw) / 2
+            painter.drawText(int(x), int(y + fm.ascent()), line)
+            y += fm.height()
 
     @staticmethod
     def _char_split(word, fm, maxw):
@@ -952,8 +962,8 @@ def _compute_days_overlay(db_path, year, month, model):
 
     Для каждой строки сотрудника считает одно число на группу — по той же
     формуле, что «Всего дней» в панели итогов (logic.total_overtime_days):
-    ночные + сверх (сверх зажата в ноль) делятся на 8-часовой день
-    с округлением вниз, плюс дни; учитываются остатки прошлого года.
+    ночные + сверх делятся на 8-часовой день с округлением вниз, плюс дни.
+    Итог текущего и предыдущего года выводится отдельно, остаток прошлого года — в скобках.
     """
     trios = model.compensation_trios()
     emp_rows = model._data_rows()
@@ -982,9 +992,12 @@ def _compute_days_overlay(db_path, year, month, model):
                 if group not in trios:
                     continue
                 ot, ot_p, h, h_p, d, d_p = (int(summ[k] or 0) for k in keys[group])
-                n = total_overtime_days(h, h_p, ot, ot_p, d, d_p)
-                n = max(0, n)  # отрицательный остаток дней показываем нулём
-                overlay[(row, group)] = "Всего %d %s" % (n, _days_word(n))
+                current = total_overtime_days(h, 0, ot, 0, d, 0)
+                previous = total_overtime_days(0, h_p, 0, ot_p, 0, d_p)
+                text = "Всего %d %s" % (current, _days_word(current))
+                if previous != 0:
+                    text += "\n(%d %s)" % (previous, _days_word(previous))
+                overlay[(row, group)] = text
         return overlay
     finally:
         db.close()

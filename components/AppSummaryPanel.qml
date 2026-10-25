@@ -36,6 +36,7 @@ Item {
             || (root.isYearView ? "на 31 декабря" : "на конец месяца")
     readonly property string prevYearLabel: root.summ.prev_year_label || "прошлый год"
     readonly property int totalDays: root.num("total_days")
+    readonly property int totalPrevDays: root.num("total_prev_days")
 
     // Колонки цифр: обычные ширины — 110/130/170/190. Если окно
     // узкое и на всё места не хватает, колонки и шрифт просто
@@ -472,20 +473,36 @@ Item {
                     Layout.minimumWidth: root.colComp
                     Layout.maximumWidth: root.colComp
                 }
-                Text {
+                ColumnLayout {
                     Layout.preferredWidth: root.colEnd
                     Layout.minimumWidth: root.colEnd
                     Layout.maximumWidth: root.colEnd
-                    Layout.fillHeight: true
-                    horizontalAlignment: Text.AlignRight
-                    verticalAlignment: Text.AlignVCenter
-                    text: root.totalDays + " " + root.daysWord(root.totalDays)
-                    color: root.totalDays < 0 ? AppTheme.textDanger : AppTheme.textPrimary
-                    font.family: AppTheme.fontFamily
-                    font.pixelSize: root.endFont
-                    font.features: {"tnum": 1}
-                    font.weight: AppTheme.weightBold
-                    elide: Text.ElideRight
+                    Layout.alignment: Qt.AlignVCenter
+                    spacing: 0
+
+                    Text {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignRight
+                        text: root.totalDays + " " + root.daysWord(root.totalDays)
+                        color: root.totalDays < 0 ? AppTheme.textDanger : AppTheme.textPrimary
+                        font.family: AppTheme.fontFamily
+                        font.pixelSize: root.endFont
+                        font.features: {"tnum": 1}
+                        font.weight: AppTheme.weightBold
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        visible: root.totalPrevDays !== 0
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignRight
+                        text: root.prevYearLabel + ": " + root.totalPrevDays
+                                + " " + root.daysWord(root.totalPrevDays)
+                        color: root.totalPrevDays < 0 ? AppTheme.textDanger : AppTheme.textTertiary
+                        font.family: AppTheme.fontFamily
+                        font.pixelSize: AppTheme.sizeMicro
+                        font.features: {"tnum": 1}
+                        elide: Text.ElideRight
+                    }
                 }
             }
 
