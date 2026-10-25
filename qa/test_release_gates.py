@@ -34,6 +34,8 @@ def main() -> int:
     wf = (ROOT / ".github" / "workflows" / "build-windows.yml").read_text(
         encoding="utf-8")
     pub = (ROOT / "tools" / "publish_release.py").read_text(encoding="utf-8")
+    assert "Для установки скачайте файл .exe." in pub, \
+        "заметки выпуска должны начинаться с подсказки скачать .exe"
 
     # ── A. workflow собирает оба файла (zip + установщик Inno Setup) ──
     for marker in ("innosetup", "iscc", "overtimetab.iss"):

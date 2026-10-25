@@ -70,7 +70,7 @@ def changelog_section(version: str = "") -> str:
     body = text[i:].strip()
     # невидимые пометки сборок (<!--b:239-->) в текст релиза не идут
     body = re.sub(r"<!--\s*b\s*:\s*\d+\s*-->", "", body)
-    return body + "\n"
+    return "Для установки скачайте файл .exe.\n\n" + body + "\n"
 
 
 def history_has_build(build: int) -> bool:
