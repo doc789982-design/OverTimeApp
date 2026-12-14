@@ -98,7 +98,22 @@ def test_backend_values():
     assert ys["hours_end_value"] == int(dec["end_hours"] or 0), ys
     assert ys["days_end_value"] == int(dec["end_days"] or 0), ys
     assert ys["overtime_end_value"] == int(dec["end_overtime"] or 0), ys
-    print("A: backend отдаёт отдельные числа и настоящие даты периода ✓")
+
+    # Для сменного графика годовая панель показывает полный период декабрь–ноябрь.
+    shift_group = db.add_group("Сменный график", is_shift=True)
+    db.conn.execute("UPDATE employee SET group_id=? WHERE id=1", (shift_group,))
+    db.set_report_period_month(True, 12)
+    main_module.clear_summary_cache()
+    backend._refresh_yearly_panorama_impl()
+    ys = backend._year_summary
+    nov = compute_month_summary(db, 1, 2026, 11)
+    assert ys["period_start_label"] == "на 1 декабря", ys
+    assert ys["period_flow_label"] == "за 2025–2026 гг.", ys
+    assert ys["period_end_label"] == "на 30 ноября", ys
+    assert ys["hours_end_value"] == int(nov["end_hours"] or 0), ys
+    assert ys["days_end_value"] == int(nov["end_days"] or 0), ys
+    assert ys["overtime_end_value"] == int(nov["end_overtime"] or 0), ys
+    print("A: календарный год и отчётный период не смешиваются; годовой итог — декабрь–ноябрь ✓")
 
 
 MONTH = {

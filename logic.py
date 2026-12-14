@@ -420,6 +420,10 @@ def get_accrual_details_for_period(db, employee_id, start_dt, end_dt):
 _SUMMARY_CACHE = {"depth": 0, "data": {}}
 
 
+def clear_summary_cache():
+    _SUMMARY_CACHE["data"].clear()
+
+
 class summary_cache_scope:
     """Включает кэш итогов месяцев до выхода из контекста.
 
@@ -538,30 +542,47 @@ def split_both_years(cur: dict, prev: dict, comp_type: str, amount: int) -> tupl
     return first, amount - first
 
 
-def _current_year_day_netting(db, employee_id: int, year: int, month: int, base_d: int) -> tuple[int, int]:
-    """Сколько дней компенсации текущего года взято из ночных часов.
+def _period_start_month(db, employee_id: int, target: date, shift_checker=None) -> int:
+    """Начало отчётного периода: день всегда 1-й, месяц настраивается отдельно."""
+    if shift_checker is None:
+        shift_checker = build_shift_checker(db, employee_id)
+    is_shift = bool(shift_checker(target))
+    getter = getattr(db, "get_report_period_month", None)
+    if getter:
+        return int(getter(is_shift))
+    return 1
 
-    Правило то же, что показывает окно компенсации: «Итого: N дн.» =
-    дни + часы/8. Когда дни отгулов исчерпали дневную копилку, каждый
-    следующий день списывается из ночных часов (8 часов за день).
-    Считаем по месяцам, в которые попадали дни компенсаций: между
-    такими месяцами копилка дней только растёт, поэтому перевес надо
-    искать в самих месяцах трат (раньше разобранный день обратно
-    в часы не возвращается).
-    Возвращает (на начало месяца, на конец месяца) — целые дни.
-    """
+
+def _accounting_period_start(db, employee_id: int, year: int, month: int,
+                             shift_checker=None) -> datetime:
+    anchor_month = _period_start_month(db, employee_id, date(year, month, 1), shift_checker)
+    start_year = year if month >= anchor_month else year - 1
+    return datetime(start_year, anchor_month, 1)
+
+
+def _period_dayoff_anchor_sql(anchor_expr: str, day_expr: str, start_month: int) -> str:
+    """SQL: если отгул вышел за отчётный год приказа, отнести его к его концу."""
+    next_start_year = (
+        f"(CAST(strftime('%Y', {anchor_expr}) AS INTEGER) + "
+        f"CASE WHEN CAST(strftime('%m', {anchor_expr}) AS INTEGER) >= {int(start_month)} "
+        "THEN 1 ELSE 0 END)"
+    )
+    period_end = f"date({next_start_year} || '-{int(start_month):02d}-01', '-1 day')"
+    return f"(CASE WHEN date({day_expr}) > {period_end} THEN {period_end} ELSE date({day_expr}) END)"
+
+
+def _current_year_day_netting(db, employee_id: int, year: int, month: int,
+                              base_d: int, period_start: datetime) -> tuple[int, int]:
+    """Сколько дней компенсации текущего отчётного периода взято из ночных часов."""
     emp = db.get_employee(employee_id)
     hy, hm = safe_get_hire_date(emp["start_month"])
     if year < hy or (year == hy and month < hm):
         return 0, 0
-    y_start = datetime(year, hm, 1) if year == hy else datetime(year, 1, 1)
-    y_s_iso, y_e_iso = d_iso(y_start.date()), d_iso(date(year + 1, 1, 1))
-
-    # Дни отгулов — по эффективным датам (тот же якорь начала периода,
-    # что и в get_comp_real), денежные дни — по дате приказа.
-    eff = """(CASE WHEN substr(cd.day_off_date,1,4) > substr(c.event_date,1,4)
-                  THEN substr(c.event_date,1,4) || '-12-31'
-                  ELSE cd.day_off_date END)"""
+    period_end = datetime(period_start.year + 1, period_start.month, 1)
+    y_s_iso, y_e_iso = d_iso(period_start.date()), d_iso(period_end.date())
+    shift_checker = build_shift_checker(db, employee_id)
+    start_month = _period_start_month(db, employee_id, period_start.date(), shift_checker)
+    eff = _period_dayoff_anchor_sql("c.event_date", "cd.day_off_date", start_month)
     spend = {}
     for r in db.conn.execute(f"""
             SELECT substr({eff},1,7) ym, COUNT(*) c
@@ -585,25 +606,25 @@ def _current_year_day_netting(db, employee_id: int, year: int, month: int, base_
         """, (employee_id, y_s_iso, y_e_iso)):
         spend[r["ym"]] = spend.get(r["ym"], 0) + int(r["sd"] or 0)
     if sum(spend.values()) <= base_d:
-        return 0, 0          # дневная копилка покрывает все траты — часы не трогаем
+        return 0, 0
 
-    shift_checker = build_shift_checker(db, employee_id)
-    holidays = db.get_holidays_month(d_iso(date(year, 1, 1)), d_iso(date(year, 12, 31)))
+    holidays = db.get_holidays_month(y_s_iso, d_iso((period_end - timedelta(days=1)).date()))
     before = after = cum = 0
+    current_month_start = datetime(year, month, 1)
     for ym in sorted(spend):
-        m_k = int(ym[5:7])
-        if m_k > month:
+        ym_year, ym_month = int(ym[:4]), int(ym[5:7])
+        spend_month = datetime(ym_year, ym_month, 1)
+        if spend_month > current_month_start:
             break
         cum += spend[ym]
-        accr = _get_accruals_for_period(db, employee_id, y_start,
-                                        month_bounds_dt(year, m_k)[1],
-                                        shift_checker, holidays)
+        accr = _get_accruals_for_period(
+            db, employee_id, period_start, month_bounds_dt(ym_year, ym_month)[1],
+            shift_checker, holidays)
         over = max(0, cum - base_d - int(accr["days"] or 0))
-        if m_k < month:
+        if spend_month < current_month_start:
             before = max(before, over)
         after = max(after, over)
     return before, after
-
 
 def compute_month_summary(db, employee_id: int, year: int, month: int) -> dict:
     _cms_key = None
@@ -636,28 +657,29 @@ def compute_month_summary(db, employee_id: int, year: int, month: int) -> dict:
 
     m_start, m_end = month_bounds_dt(year, month)
     m_s_iso, m_e_iso = d_iso(m_start.date()), d_iso(m_end.date())
-    y_start = datetime(year, hire_m, 1) if year == hire_y else datetime(year, 1, 1)
+    y_start = _accounting_period_start(db, employee_id, year, month, shift_checker)
+    period_end = datetime(y_start.year + 1, y_start.month, 1)
+    y_start_iso = d_iso(y_start.date())
+    period_end_iso = d_iso(period_end.date())
+    start_month = y_start.month
+    try:
+        hire_date = d_parse(str(emp["hire_date"] or "")[:10])
+    except Exception:
+        hire_date = date(hire_y, hire_m, 1)
+    first_accounting_period = y_start.date() <= hire_date < period_end.date()
 
-    # 1. ТЕКУЩИЙ ГОД (База накоплений)
-    # С 1 января начинается новый учётный период: «этот год» стартует с нуля и
-    # копится заново. Вводные остатки из карточки сотрудника действуют только в
-    # год приёма (первый год учёта) — на следующие годы они не переносятся.
-    if year == hire_y:
-        base_h, base_o, base_d = int(emp["opening_minutes"] or 0), int(emp["opening_overtime_minutes"] or 0), int(emp["opening_days"] or 0)
+    # Вводной остаток применяется только в первом отчётном периоде сотрудника.
+    if first_accounting_period:
+        base_h = int(emp["opening_minutes"] or 0)
+        base_o = int(emp["opening_overtime_minutes"] or 0)
+        base_d = int(emp["opening_days"] or 0)
+        ph = int(emp["prev_opening_minutes"] or 0)
+        po = int(emp["prev_opening_overtime_minutes"] or 0)
+        pd = int(emp["prev_opening_days"] or 0)
     else:
-        base_h, base_o, base_d = 0, 0, 0
-
-    # 2. ЭТАЛОН ПРОШЛОГО ГОДА (Заначка)
-    # В год приёма заначка — это то, что ввели в карточке («Предыдущий год»).
-    # С каждого следующего года заначкой становится остаток «этого года» на
-    # 31 декабря прошлого года: на новый год переносится именно он. То, что лежало в
-    # заначке годом раньше (то есть остаток позапрошлого года), с 1 января
-    # сгорает — неиспользованные остатки старше одного года не учитываются.
-    # Рекурсия здесь безопасна, так как глубина - всего несколько лет.
-    if year == hire_y:
-        ph, po, pd = int(emp["prev_opening_minutes"] or 0), int(emp["prev_opening_overtime_minutes"] or 0), int(emp["prev_opening_days"] or 0)
-    else:
-        prev_summ = compute_month_summary(db, employee_id, year - 1, 12)
+        base_h = base_o = base_d = 0
+        previous_date = y_start.date() - timedelta(days=1)
+        prev_summ = compute_month_summary(db, employee_id, previous_date.year, previous_date.month)
         ph, po, pd = prev_summ["end_hours"], prev_summ["end_overtime"], prev_summ["end_days"]
 
     # Вспомогательная функция для списаний из Эталона (1900 год)
@@ -680,11 +702,8 @@ def compute_month_summary(db, employee_id: int, year: int, month: int) -> dict:
         # считается по самому дню. Дни периода, перешагнувшие 1 января,
         # списываются декабрём того года, где период начался, — заначка
         # следующего года не уходит в минус от чужих трат.
-        anchor_dayoff = """
-            (CASE WHEN substr(cd.day_off_date,1,4) > substr(COALESCE(c.order_date, cd.day_off_date),1,4)
-                  THEN substr(COALESCE(c.order_date, cd.day_off_date),1,4) || '-12-31'
-                  ELSE cd.day_off_date END)
-        """
+        anchor_dayoff = _period_dayoff_anchor_sql(
+            "COALESCE(c.order_date, cd.day_off_date)", "cd.day_off_date", start_month)
         r_d_dayoff = db.conn.execute(f"""
             SELECT COUNT(*) as cd 
             FROM comp_day_off_date cd
@@ -724,7 +743,7 @@ def compute_month_summary(db, employee_id: int, year: int, month: int) -> dict:
     # лет её больше не уменьшают (и не уводят в минус чужой остаток). Для года
     # приёма окно прежнее — от начала учёта (1900-01-01), чтобы не менять
     # поведение по уже введённым в карточку данным.
-    stash_from = "1900-01-01" if year == hire_y else f"{year:04d}-01-01"
+    stash_from = "1900-01-01" if first_accounting_period else y_start_iso
     spent_before = get_prev_year_spent(stash_from, m_s_iso)
     spent_now = get_prev_year_spent(m_s_iso, m_e_iso)
 
@@ -753,11 +772,8 @@ def compute_month_summary(db, employee_id: int, year: int, month: int) -> dict:
                 # Дни отгула крепятся к году НАЧАЛА ПЕРИОДА (event_date записи):
         # период, перешагнувший 1 января, целиком оплачивается тем годом,
         # в котором начался — дни следующего года списываются его декабрём.
-        effective_day = """
-            (CASE WHEN substr(cd.day_off_date,1,4) > substr(c.event_date,1,4)
-                  THEN substr(c.event_date,1,4) || '-12-31'
-                  ELSE cd.day_off_date END)
-        """
+        effective_day = _period_dayoff_anchor_sql(
+            "c.event_date", "cd.day_off_date", start_month)
         r_d2 = db.conn.execute(f"""
             SELECT COUNT(*) as cd 
             FROM comp_day_off_date cd
@@ -776,12 +792,13 @@ def compute_month_summary(db, employee_id: int, year: int, month: int) -> dict:
             elif row["unit"] == "overtime": res["overtime"] = int(row["sm"] or 0)
         return res
 
-    comp_before = get_comp_real(d_iso(y_start.date()), m_s_iso)
+    comp_before = get_comp_real(y_start_iso, m_s_iso)
     comp_now = get_comp_real(m_s_iso, m_e_iso)
 
-    # Накопления
-    ytd_before = _get_accruals_for_period(db, employee_id, y_start, m_start, shift_checker, db.get_holidays_month(d_iso(date(year, 1, 1)), d_iso(date(year, 12, 31))))
-    this_acc = _get_accruals_for_period(db, employee_id, m_start, m_end, shift_checker, db.get_holidays_month(d_iso(date(year, 1, 1)), d_iso(date(year, 12, 31))))
+    # Накопления считаются от начала именно этого отчётного периода.
+    period_holidays = db.get_holidays_month(y_start_iso, d_iso((period_end - timedelta(days=1)).date()))
+    ytd_before = _get_accruals_for_period(db, employee_id, y_start, m_start, shift_checker, period_holidays)
+    this_acc = _get_accruals_for_period(db, employee_id, m_start, m_end, shift_checker, period_holidays)
     norm_m = compute_month_norm_minutes(db, employee_id, year, month, shift_checker)
 
     # Дни сверх дневной копилки закрываются ночными часами (8 ч = день) —
@@ -800,7 +817,7 @@ def compute_month_summary(db, employee_id: int, year: int, month: int) -> dict:
     spent_now = dict(spent_now, days=ne_d - nb_d, hours=ne_h - nb_h)
 
     # Текущий год: копилка дней растёт с начислениями — считаем по месяцам.
-    ex_b, ex_a = _current_year_day_netting(db, employee_id, year, month, base_d)
+    ex_b, ex_a = _current_year_day_netting(db, employee_id, year, month, base_d, y_start)
     if ex_a:
         comp_before = dict(comp_before, hours=comp_before["hours"] + ex_b * 480,
                            days=comp_before["days"] - ex_b)

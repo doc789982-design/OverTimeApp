@@ -29,7 +29,7 @@ from PySide6.QtCore import QObject, Slot, Signal, Property, QUrl, QThread, QTime
 
 from database import DB, format_day_conflicts
 from utils import fmt_date_iso, fmt_dt_iso, d_iso, d_parse, dt_parse, dt_iso, parse_hhmm, subtract_intervals, intersect, merge_intervals, fmt_minutes_ru_words, fmt_minutes_ru_full, month_bounds_dt, ru_plural
-from logic import compute_month_summary, is_employee_shift, is_employee_shifted_weekends, validate_non_negative_over_year, default_is_working, build_shifted_weekend_checker, resolve_is_working, _row_flag, summary_cache_scope, total_overtime_days, previous_year_rest_days, count_workdays_between, split_both_years
+from logic import compute_month_summary, is_employee_shift, is_employee_shifted_weekends, validate_non_negative_over_year, default_is_working, build_shifted_weekend_checker, resolve_is_working, _row_flag, summary_cache_scope, clear_summary_cache, total_overtime_days, previous_year_rest_days, count_workdays_between, split_both_years, _accounting_period_start
 import app_update
 
 # ====================================================
@@ -469,6 +469,8 @@ class Backend(QObject):
     hotkeysListChanged = Signal()
     printerListChanged = Signal()
     departmentDataChanged = Signal()
+    reportPeriodSettingsChanged = Signal()
+    shiftPeriodNoticeChanged = Signal()
     employeeTransferHistoryChanged = Signal()
     isDarkThemeChanged = Signal()    
     itemDeleted = Signal(str, str)
@@ -1118,6 +1120,29 @@ class Backend(QObject):
     @Property(dict, notify=departmentDataChanged)
     def departmentData(self): return self._department_data    
 
+    @Property(int, notify=reportPeriodSettingsChanged)
+    def shiftReportPeriodMonth(self):
+        return self.active_db.get_report_period_month(True) if self.active_db else 1
+
+    @Property(int, notify=reportPeriodSettingsChanged)
+    def dailyReportPeriodMonth(self):
+        return self.active_db.get_report_period_month(False) if self.active_db else 1
+
+    @Property(bool, notify=shiftPeriodNoticeChanged)
+    def shiftPeriodNoticePending(self):
+        return bool(self.active_db and
+                    self.active_db.get_meta("shift_period_notice_state", "done") == "pending")
+
+    @Property(list, constant=True)
+    def reportPeriodMonths(self):
+        return [
+            {"text": name, "value": index}
+            for index, name in enumerate(
+                ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+                 "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"],
+                start=1)
+        ]
+
     @Property(list, notify=hotkeysListChanged)
     def hotkeysList(self): return self._hotkeys_list
 
@@ -1289,8 +1314,6 @@ class Backend(QObject):
         if not self.active_db:
             return []
         today = today or date.today()
-        year_end = date(today.year, 12, 31)
-        prod_calendar = self.getProdCalendar(today.year)
         employees = self.active_db.list_employees_for_month(
             today.year, today.month, True, ""
         )
@@ -1310,7 +1333,10 @@ class Backend(QObject):
                     end_date = self._parse_optional_date(emp["end_date"])
                     if end_date and end_date < today:
                         continue
-                    capacity_end = min(year_end, end_date) if end_date else year_end
+                    period_start = _accounting_period_start(
+                        self.active_db, emp_id, today.year, today.month)
+                    period_end = date(period_start.year + 1, period_start.month, 1) - timedelta(days=1)
+                    capacity_end = min(period_end, end_date) if end_date else period_end
 
                     summ = compute_month_summary(
                         self.active_db, emp_id, today.year, today.month
@@ -1324,16 +1350,30 @@ class Backend(QObject):
                     if prev_days <= 0:
                         continue
 
-                    workdays = count_workdays_between(
-                        self.active_db, emp_id, today, capacity_end, prod_calendar
-                    )
+                    workdays = 0
+                    cursor = today
+                    while cursor <= capacity_end:
+                        year_end = date(cursor.year, 12, 31)
+                        segment_end = min(capacity_end, year_end)
+                        workdays += count_workdays_between(
+                            self.active_db, emp_id, cursor, segment_end,
+                            self.getProdCalendar(cursor.year))
+                        cursor = segment_end + timedelta(days=1)
                     if prev_days >= workdays:
+                        previous_end = period_start.date() - timedelta(days=1)
+                        previous_start = date(period_start.year - 1, period_start.month, 1)
+                        previous_label = (f"{previous_start.year} год"
+                                          if previous_start.year == previous_end.year
+                                          else f"{previous_start.year}–{previous_end.year} гг.")
                         rows.append({
                             "id": emp_id,
                             "name": self._short_employee_name(emp),
                             "prev_rest_days": int(prev_days),
                             "workdays_left": int(workdays),
                             "excess_days": int(prev_days - workdays),
+                            "period_end": capacity_end.isoformat(),
+                            "period_end_full": period_end.isoformat(),
+                            "previous_period_label": previous_label,
                         })
                 except Exception:
                     continue
@@ -1344,34 +1384,63 @@ class Backend(QObject):
     def _format_expiring_rest_message(rows, today) -> str:
         if not rows:
             return ""
-        prev_year = today.year - 1
-        if len(rows) == 1:
+
+        def deadline_text(row):
+            try:
+                d = d_parse(row.get("period_end") or row.get("period_end_full"))
+                names = ["января", "февраля", "марта", "апреля", "мая", "июня",
+                         "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+                return f"{d.day} {names[d.month - 1]} {d.year} года"
+            except Exception:
+                return "конца отчётного периода"
+
+        # При обычной настройке 1 января оставляем привычное сообщение,
+        # чтобы не менять уже знакомый текст для ежедневного графика.
+        one_deadline = {row.get("period_end_full") for row in rows}
+        one_label = {row.get("previous_period_label") for row in rows}
+        calendar_deadline = len(one_deadline) == 1 and next(iter(one_deadline), "").endswith("-12-31")
+        if len(rows) == 1 and calendar_deadline:
             row = rows[0]
             if row["excess_days"] > 0:
                 tail = "Часть отдыха уже не поместится до 31 декабря."
             else:
                 tail = "Чтобы успеть, нужно отдыхать каждый оставшийся рабочий день."
+            prev_label = row.get("previous_period_label") or f"{today.year - 1} год"
             return (
-                f"Пора отгулять переработку за {prev_year} год. "
+                f"Пора отгулять переработку за {prev_label}. "
                 f"{row['name']} — {row['prev_rest_days']} дн., "
                 f"а рабочих дней до конца {today.year} года осталось "
                 f"{row['workdays_left']}. {tail}"
             )
 
-        lines = [
-            f"Пора отгулять переработку за {prev_year} год — "
-            f"неиспользованного отдыха уже не меньше, чем рабочих дней "
-            f"до конца {today.year} года:"
-        ]
+        if calendar_deadline and len(one_label) == 1:
+            prev_label = next(iter(one_label))
+            lines = [
+                f"Пора отгулять переработку за {prev_label} — "
+                f"неиспользованного отдыха уже не меньше, чем рабочих дней "
+                f"до конца {today.year} года:"
+            ]
+            for row in rows[:4]:
+                lines.append(
+                    f"• {row['name']} — {row['prev_rest_days']} дн. "
+                    f"при {row['workdays_left']} рабочих днях"
+                )
+            if len(rows) > 4:
+                lines.append(f"• и ещё {len(rows) - 4}")
+            if any(row["excess_days"] > 0 for row in rows):
+                lines.append("У части сотрудников отдых уже не поместится до 31 декабря.")
+            return "\n".join(lines)
+
+        lines = ["Пора использовать остаток предыдущего отчётного периода:"]
         for row in rows[:4]:
             lines.append(
-                f"• {row['name']} — {row['prev_rest_days']} дн. "
-                f"при {row['workdays_left']} рабочих днях"
+                f"• {row['name']} — {row['prev_rest_days']} дн.; "
+                f"до {deadline_text(row)} осталось {row['workdays_left']} рабочих дней"
             )
         if len(rows) > 4:
             lines.append(f"• и ещё {len(rows) - 4}")
         if any(row["excess_days"] > 0 for row in rows):
-            lines.append("У части сотрудников отдых уже не поместится до 31 декабря.")
+            lines.append("Часть отдыха уже не поместится до границы отчётного периода.")
         return "\n".join(lines)
 
     @Slot(result="QVariant")
@@ -1480,7 +1549,47 @@ class Backend(QObject):
         self.refresh_groups()
         self.refresh_employees() 
         self.refresh_calendar()
+        self.reportPeriodSettingsChanged.emit()
+        self.shiftPeriodNoticeChanged.emit()
         self.databaseOpened.emit()
+
+    def _refresh_report_period_views(self):
+        clear_summary_cache()
+        self.reportPeriodSettingsChanged.emit()
+        self.refresh_employees()
+        self.refresh_calendar()
+        self.refresh_yearly_panorama()
+
+    @Slot(bool, int)
+    def setReportPeriodMonth(self, is_shift, month):
+        if not self.active_db:
+            return
+        try:
+            month = int(month)
+            if month < 1 or month > 12:
+                raise ValueError("Месяц должен быть от 1 до 12")
+            self.active_db.set_report_period_month(bool(is_shift), month)
+            if is_shift:
+                self.active_db.set_meta("shift_period_notice_state", "done")
+                self.active_db.conn.commit()
+                self.shiftPeriodNoticeChanged.emit()
+            self._refresh_report_period_views()
+            self.showToast.emit("Начало отчётного периода сохранено", "success")
+        except Exception as e:
+            self.showToast.emit(f"Не удалось сохранить начало периода: {e}", "error")
+
+    @Slot()
+    def enableShiftReportingPeriod(self):
+        """Подтверждение уведомления: сменный период начинается 1 декабря."""
+        self.setReportPeriodMonth(True, 12)
+
+    @Slot()
+    def deferShiftReportingPeriod(self):
+        if not self.active_db:
+            return
+        self.active_db.set_meta("shift_period_notice_state", "deferred")
+        self.active_db.conn.commit()
+        self.shiftPeriodNoticeChanged.emit()
 
     @Slot()
     def prevMonth(self):
@@ -2466,10 +2575,20 @@ class Backend(QObject):
         self._yearly_data = matrix
         self.yearlyDataChanged.emit()
 
-        # === СОБИРАЕМ ИТОГИ ЗА ГОД ДЛЯ НИЖНЕЙ ПАНЕЛИ ===
-        # Панель балансов — одна на месяц и на год, поэтому годовой набор полей
-        # повторяет месячный: «на начало года / начислено / компенсировано /
-        # остаток на конец года» + скобка прошлого года у остатков.
+        # === ИТОГИ ЗА ОТЧЁТНЫЙ ПЕРИОД ДЛЯ НИЖНЕЙ ПАНЕЛИ ===
+        # Календарная сетка выше остаётся январь–декабрь, а балансовые итоги
+        # идут по отдельному годовому периоду сотрудника.
+        period_start = _accounting_period_start(
+            self.active_db, eid, self.current_year, 1,
+            lambda d=None: is_employee_shift(self.active_db, eid, d))
+        period_end = datetime(period_start.year + 1, period_start.month, 1)
+        period_end_date = period_end.date() - timedelta(days=1)
+        period_months = []
+        cursor = period_start.date()
+        for _ in range(12):
+            period_months.append((cursor.year, cursor.month))
+            cursor = date(cursor.year + (1 if cursor.month == 12 else 0),
+                          1 if cursor.month == 12 else cursor.month + 1, 1)
         t_acc_h = t_acc_o = t_acc_d = 0
         # Списано: отдельно этот год (real) и прошлый год (prev) — для серой скобки
         t_comp_h = t_comp_hp = 0
@@ -2481,9 +2600,11 @@ class Backend(QObject):
         start_h = start_o = start_d = 0
         prev_h_start = prev_o_start = prev_d_start = 0
         start_taken = False
+        hire_row = self.active_db.get_employee(eid)
+        hire_month_key = str((hire_row["hire_date"] or hire_row["start_month"] or "2000-01"))[:7]
 
-        for m in range(1, 13):
-            s = compute_month_summary(self.active_db, eid, self.current_year, m)
+        for period_index, (period_year, m) in enumerate(period_months):
+            s = compute_month_summary(self.active_db, eid, period_year, m)
             t_acc_h += s["acc_hours"]
             t_acc_o += s["acc_overtime"]
             t_acc_d += s["acc_days"]
@@ -2493,15 +2614,15 @@ class Backend(QObject):
             t_comp_op += s.get("comp_o_prev", 0)
             t_comp_d += s.get("comp_d_real", 0)
             t_comp_dp += s.get("comp_d_prev", 0)
-            # До приёма сотрудника compute_month_summary отдаёт нули без «прошлогодних»
-            # ключей — по их наличию и берём первый содержательный месяц как «на начало».
-            if not start_taken and "prev_h_start" in s:
+            # Начальную сумму берём с первого месяца службы в отчётном периоде.
+            if (not start_taken and f"{period_year:04d}-{m:02d}" >= hire_month_key
+                    and "prev_h_start" in s):
                 start_taken = True
                 start_h, start_o, start_d = s["start_hours"], s["start_overtime"], s["start_days"]
                 prev_h_start = s["prev_h_start"]
                 prev_o_start = s["prev_o_start"]
                 prev_d_start = s["prev_d_start"]
-            if m == 12:
+            if period_index == len(period_months) - 1:
                 end_h, end_o, end_d = s["end_hours"], s["end_overtime"], s["end_days"]
                 prev_h_end = s.get("prev_h_end", 0)
                 prev_o_end = s.get("prev_o_end", 0)
@@ -2511,17 +2632,21 @@ class Backend(QObject):
         total_days = total_overtime_days(end_h, prev_h_end, end_o, prev_o_end, end_d, prev_d_end)
 
         b_days = o_days = k_days = 0
-        for date_str, info in data_map.items():
-            if info["type"] == "status":
-                if info["val"] == "Б": b_days += 1
-                elif info["val"] == "О": o_days += 1
-                elif info["val"] == "К": k_days += 1
+        for row in self.active_db.conn.execute(
+                "SELECT status, COUNT(*) AS n FROM employee_day_status "
+                "WHERE employee_id=? AND date>=? AND date<=? GROUP BY status",
+                (eid, d_iso(period_start.date()), d_iso(period_end_date))).fetchall():
+            if row["status"] == "Б": b_days = int(row["n"] or 0)
+            elif row["status"] == "О": o_days = int(row["n"] or 0)
+            elif row["status"] == "К": k_days = int(row["n"] or 0)
 
         try:
             from export import TemplateExporter
-            mh = self.active_db.conn.execute("SELECT COALESCE(SUM(amount_minutes),0) AS m FROM compensation WHERE employee_id=? AND method='money' AND unit='hours' AND event_date IS NOT NULL AND event_date >= ? AND event_date <= ?", (eid, y_start, y_end)).fetchone()["m"]
-            mo = self.active_db.conn.execute("SELECT COALESCE(SUM(amount_minutes),0) AS m FROM compensation WHERE employee_id=? AND method='money' AND unit='overtime' AND event_date IS NOT NULL AND event_date >= ? AND event_date <= ?", (eid, y_start, y_end)).fetchone()["m"]
-            md = self.active_db.conn.execute("SELECT COALESCE(SUM(amount_days),0) AS d FROM compensation WHERE employee_id=? AND method='money' AND unit='days' AND event_date IS NOT NULL AND event_date >= ? AND event_date <= ?", (eid, y_start, y_end)).fetchone()["d"]
+            report_start_iso = d_iso(period_start.date())
+            report_end_iso = d_iso(period_end_date)
+            mh = self.active_db.conn.execute("SELECT COALESCE(SUM(amount_minutes),0) AS m FROM compensation WHERE employee_id=? AND method='money' AND unit='hours' AND event_date IS NOT NULL AND event_date >= ? AND event_date <= ?", (eid, report_start_iso, report_end_iso)).fetchone()["m"]
+            mo = self.active_db.conn.execute("SELECT COALESCE(SUM(amount_minutes),0) AS m FROM compensation WHERE employee_id=? AND method='money' AND unit='overtime' AND event_date IS NOT NULL AND event_date >= ? AND event_date <= ?", (eid, report_start_iso, report_end_iso)).fetchone()["m"]
+            md = self.active_db.conn.execute("SELECT COALESCE(SUM(amount_days),0) AS d FROM compensation WHERE employee_id=? AND method='money' AND unit='days' AND event_date IS NOT NULL AND event_date >= ? AND event_date <= ?", (eid, report_start_iso, report_end_iso)).fetchone()["d"]
             
             parts = []
             if mh: parts.append(f"{fmt_minutes_ru_words(mh)} (ноч.)")
@@ -2531,13 +2656,20 @@ class Backend(QObject):
         except:
             money_txt = "—"
 
+        report_month_names = ["января", "февраля", "марта", "апреля", "мая", "июня",
+                              "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+        period_start_label = f"на {period_start.day} {report_month_names[period_start.month - 1]}"
+        period_end_label = f"на {period_end_date.day} {report_month_names[period_end_date.month - 1]}"
+        period_year_label = (f"за {period_start.year} год" if period_start.year == period_end_date.year
+                             else f"за {period_start.year}–{period_end_date.year} гг.")
+        previous_period_year = (period_start.date() - timedelta(days=1)).year
         self._year_summary = {
             # Подписи и сырые числа для строковой панели «Итоги»:
             # этот год и прошлый показываются раздельно, без скобок.
-            "period_start_label": "на 1 января",
-            "period_flow_label": f"за {self.current_year} год",
-            "period_end_label": "на 31 декабря",
-            "prev_year_label": f"{self.current_year - 1} год",
+            "period_start_label": period_start_label,
+            "period_flow_label": period_year_label,
+            "period_end_label": period_end_label,
+            "prev_year_label": f"{previous_period_year} год",
             "hours_start_value": int(start_h or 0),
             "hours_acc_value": int(t_acc_h or 0),
             "hours_comp_value": int(t_comp_h or 0),

@@ -171,6 +171,26 @@ def test_backend_rows_and_slot():
     print("D: текст слота, первый сотрудник и отдельный тумблер верны ✓")
 
 
+def test_custom_period_deadline():
+    db = make_db("shift_deadline.sqlite")
+    shift_group = db.add_group("Сменный график", is_shift=True)
+    add_employee(db, "Сменщик", start="2025-12", prev_days=30,
+                 group_id=shift_group)
+    db.set_report_period_month(True, 12)
+
+    backend = main_module.Backend.__new__(main_module.Backend)
+    QObject.__init__(backend)
+    backend.active_db = db
+    rows = backend._expiring_rest_rows(date(2026, 11, 20))
+    assert len(rows) == 1, rows
+    assert rows[0]["period_end_full"] == "2026-11-30", rows[0]
+    assert rows[0]["period_end"] == "2026-11-30", rows[0]
+    message = backend._format_expiring_rest_message(rows, date(2026, 11, 20))
+    assert "30 ноября 2026 года" in message, message
+    assert "остаток предыдущего отчётного периода" in message, message
+    print("F: сменный график напоминает об остатке до 30 ноября, а не до 31 декабря ✓")
+
+
 def test_qml_contract():
     main_qml = (ROOT / "main.qml").read_text(encoding="utf-8")
     settings = (ROOT / "components/SettingsDialog.qml").read_text(encoding="utf-8")
@@ -198,6 +218,7 @@ def main():
     test_previous_year_math()
     test_workday_count()
     test_backend_rows_and_slot()
+    test_custom_period_deadline()
     test_qml_contract()
     print("PASS: напоминание об отдыхе за прошлый год работает")
     return 0

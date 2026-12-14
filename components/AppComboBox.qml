@@ -44,7 +44,7 @@ ComboBox {
         radius: AppTheme.radiusMedium
         
         border.color: !control.enabled ? AppTheme.borderDisabled :
-                      (control.popup.visible ? AppTheme.borderFocus : 
+                      (control.popup.visible ? AppTheme.borderFocus :
                       (control.hovered ? AppTheme.textSecondary : AppTheme.borderInput))
         border.width: control.popup.visible ? AppTheme.focusWidth : 1
         

@@ -39,7 +39,13 @@ class DB:
         self._redo_stack = []
         self._max_history = 20
         
+        had_meta_table = self._has_table("meta")
         self._init_or_migrate()
+        # Для старых баз один раз предлагаем включить новый период сменного
+        # графика. Новые пустые базы создаются уже с готовым состоянием.
+        if had_meta_table and self.get_meta("shift_period_notice_state") is None:
+            self.set_meta("shift_period_notice_state", "pending")
+            self.conn.commit()
         # Месяц приема стал датой приема: у существующих записей
         # дата = 1-е число их месяца — поведение не меняется ни на копейку.
         try: self.conn.execute("ALTER TABLE employee ADD COLUMN hire_date TEXT")
@@ -195,6 +201,9 @@ class DB:
         try:
             c.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
             c.execute(
+                "INSERT INTO meta(key,value) VALUES('shift_period_notice_state','done')"
+            )
+            c.execute(
                 """
                 CREATE TABLE department_settings (
                     id INTEGER PRIMARY KEY CHECK (id=1),
@@ -346,6 +355,28 @@ class DB:
 
     def set_meta(self, key: str, value: str) -> None:
         self.conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+    @staticmethod
+    def _valid_period_month(value, default=1) -> int:
+        try:
+            month = int(value)
+            return month if 1 <= month <= 12 else default
+        except (TypeError, ValueError):
+            return default
+
+    def get_report_period_month(self, is_shift: bool) -> int:
+        """Месяц начала годового отчётного периода (день всегда первый)."""
+        key = "shift_report_period_month" if is_shift else "daily_report_period_month"
+        default = 1
+        return self._valid_period_month(self.get_meta(key, str(default)), default)
+
+    def set_report_period_month(self, is_shift: bool, month: int) -> None:
+        month = self._valid_period_month(month, 0)
+        if not month:
+            raise ValueError("Месяц начала периода должен быть от 1 до 12")
+        key = "shift_report_period_month" if is_shift else "daily_report_period_month"
+        self.set_meta(key, str(month))
+        self.conn.commit()
 
     def get_department_name(self) -> str:
         r = self.conn.execute("SELECT department_name FROM department_settings WHERE id=1").fetchone()

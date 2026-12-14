@@ -88,7 +88,8 @@ AppLargeModal {
                         { title: "Управление базами",    icon: "../icons/database.svg",  desc: "Подключение и экспорт" },
                         { title: "Данные подразделения", icon: "../icons/briefcase.svg", desc: "Реквизиты отдела" },
                         { title: "Уведомления",          icon: "../icons/bell.svg",      desc: "Напоминания программы" },
-                        { title: "Обновление",           icon: "../icons/sparkle.svg",   desc: "Новая версия с флешки" }
+                        { title: "Обновление",           icon: "../icons/sparkle.svg",   desc: "Новая версия с флешки" },
+                        { title: "Отчётный период",      icon: "../icons/calendar.svg",  desc: "Начало учёта по графикам" }
                     ]
 
                     delegate: Item {
@@ -825,6 +826,53 @@ AppLargeModal {
                             font.pixelSize: AppTheme.sizeBody
                         }
                     }
+
+                // ── 7. Отчётный период ────────────────────
+                SettingsPage {
+                    title: "Отчётный период"
+                    description: "Для сменного и ежедневного графиков начало периода задаётся отдельно. Годовой период начинается первого числа выбранного месяца."
+
+                    Text {
+                        width: parent.width
+                        text: "Смена месяца пересчитает остатки по новой границе периода. Записи и приказы останутся на месте."
+                        color: AppTheme.textSecondary
+                        font.family: AppTheme.fontFamily
+                        font.pixelSize: AppTheme.sizeBody
+                        wrapMode: Text.WordWrap
+                    }
+
+                    AppComboBox {
+                        id: shiftPeriodMonthBox
+                        width: Math.min(parent.width, 420)
+                        label: "Сменный график: период начинается с"
+                        cutoutColor: AppTheme.bgBase
+                        model: backend.reportPeriodMonths
+                        textRole: "text"
+                        valueRole: "value"
+                        Component.onCompleted: currentIndex = Math.max(0, backend.shiftReportPeriodMonth - 1)
+                        onActivated: function(index) { backend.setReportPeriodMonth(true, currentValue) }
+                    }
+
+                    AppComboBox {
+                        id: dailyPeriodMonthBox
+                        width: Math.min(parent.width, 420)
+                        label: "Ежедневный график: период начинается с"
+                        cutoutColor: AppTheme.bgBase
+                        model: backend.reportPeriodMonths
+                        textRole: "text"
+                        valueRole: "value"
+                        Component.onCompleted: currentIndex = Math.max(0, backend.dailyReportPeriodMonth - 1)
+                        onActivated: function(index) { backend.setReportPeriodMonth(false, currentValue) }
+                    }
+                }
+            }
+
+            Connections {
+                target: backend
+                function onReportPeriodSettingsChanged() {
+                    shiftPeriodMonthBox.currentIndex = Math.max(0, backend.shiftReportPeriodMonth - 1)
+                    dailyPeriodMonthBox.currentIndex = Math.max(0, backend.dailyReportPeriodMonth - 1)
+                }
             }
         }
     }

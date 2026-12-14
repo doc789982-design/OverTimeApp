@@ -1042,6 +1042,7 @@ ApplicationWindow {
     // ДИАЛОГИ
     // ==========================================
     AppUI.WhatsNewDialog    { id: whatsNewDialog }
+    AppUI.ShiftPeriodNoticeDialog { id: shiftPeriodNoticeDialog }
     AppUI.RecoDialog         { id: recoDialog }
     AppUI.ProdCalendarDialog { id: prodCalendarDialog }
     AppUI.HelpDialog        {
@@ -1155,6 +1156,25 @@ FileDialog {
         id: whatsNewTimer
         interval: 700; running: true; repeat: false
         onTriggered: whatsNewDialog.showIfNeeded()
+    }
+    Timer {
+        id: shiftPeriodNoticeTimer
+        interval: 1300; running: true; repeat: false
+        onTriggered: {
+            if (!whatsNewDialog.opened)
+                shiftPeriodNoticeDialog.showIfNeeded()
+        }
+    }
+    Connections {
+        target: whatsNewDialog
+        function onClosed() {
+            if (backend.shiftPeriodNoticePending)
+                shiftPeriodNoticeTimer.restart()
+        }
+    }
+    Connections {
+        target: backend
+        function onDatabaseOpened() { shiftPeriodNoticeTimer.restart() }
     }
 
     function checkAndNotify(expiryOnly) {
